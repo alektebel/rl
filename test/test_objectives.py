@@ -18919,6 +18919,339 @@ class TestGPWorldModel:
         mean, var = model(unc_action, unc_obs)
         assert mean.shape == (2, obs_dim)
 
+    @pytest.mark.parametrize("obs_dim,action_dim", [(2, 1), (4, 2)])
+    def test_particle_forward_shapes(self, obs_dim, action_dim):
+        from torchrl.modules.models.gp import GPWorldModel
+
+        n_samples = 20
+        model = GPWorldModel(obs_dim=obs_dim, action_dim=action_dim)
+
+        obs = torch.randn(n_samples, obs_dim)
+        action = torch.randn(n_samples, action_dim)
+        next_obs = obs + 0.1 * torch.randn(n_samples, obs_dim)
+
+        dataset = TensorDict(
+            {
+                "observation": obs,
+                "action": action,
+                ("next", "observation"): next_obs,
+            },
+            batch_size=[n_samples],
+        )
+        model.fit(dataset)
+        model.freeze_and_detach()
+
+        batch = 5
+        test_obs = torch.randn(batch, obs_dim)
+        test_action = torch.randn(batch, action_dim)
+
+        sample = model.particle_forward(test_action, test_obs)
+
+        assert sample.shape == (batch, obs_dim)
+
+    def test_particle_forward_is_stochastic(self):
+        from torchrl.modules.models.gp import GPWorldModel
+
+        obs_dim, action_dim = 2, 1
+        n_samples = 20
+        model = GPWorldModel(obs_dim=obs_dim, action_dim=action_dim)
+
+        obs = torch.randn(n_samples, obs_dim)
+        action = torch.randn(n_samples, action_dim)
+        next_obs = obs + 0.1 * torch.randn(n_samples, obs_dim)
+
+        dataset = TensorDict(
+            {
+                "observation": obs,
+                "action": action,
+                ("next", "observation"): next_obs,
+            },
+            batch_size=[n_samples],
+        )
+        model.fit(dataset)
+        model.freeze_and_detach()
+
+        test_obs = torch.randn(10, obs_dim)
+        test_action = torch.randn(10, action_dim)
+
+        sample1 = model.particle_forward(test_action, test_obs)
+        sample2 = model.particle_forward(test_action, test_obs)
+
+        # Two draws from the posterior should (almost surely) differ
+        assert not torch.allclose(sample1, sample2)
+
+    def test_particle_forward_gradients_flow(self):
+        from torchrl.modules.models.gp import GPWorldModel
+
+        obs_dim, action_dim = 2, 1
+        n_samples = 20
+        model = GPWorldModel(obs_dim=obs_dim, action_dim=action_dim).double()
+
+        obs = torch.randn(n_samples, obs_dim, dtype=torch.float64)
+        action = torch.randn(n_samples, action_dim, dtype=torch.float64)
+        next_obs = obs + 0.1 * torch.randn(n_samples, obs_dim, dtype=torch.float64)
+
+        dataset = TensorDict(
+            {
+                "observation": obs,
+                "action": action,
+                ("next", "observation"): next_obs,
+            },
+            batch_size=[n_samples],
+        )
+        model.fit(dataset)
+        model.freeze_and_detach()
+
+        test_obs = torch.randn(3, obs_dim, dtype=torch.float64)
+        test_action = torch.randn(3, action_dim, dtype=torch.float64, requires_grad=True)
+
+        sample = model.particle_forward(test_action, test_obs)
+        sample.sum().backward()
+
+        assert test_action.grad is not None
+
+
+class TestParticleRBFController:
+    def test_creation(self):
+        from torchrl.modules.models.rbf_controller import ParticleRBFController
+
+        base = RBFController(input_dim=4, output_dim=1, max_action=1.0, n_basis=5)
+        particle = ParticleRBFController(base)
+        assert particle.base_controller is base
+
+    @pytest.mark.parametrize("input_dim,output_dim", [(2, 1), (4, 2)])
+    def test_forward_shapes(self, input_dim, output_dim):
+        from torchrl.modules.models.rbf_controller import ParticleRBFController
+
+        base = RBFController(
+            input_dim=input_dim, output_dim=output_dim, max_action=1.0, n_basis=5
+        ).double()
+        particle = ParticleRBFController(base)
+
+        batch = 3
+        obs = torch.randn(batch, input_dim, dtype=torch.float64)
+        action = particle(obs)
+
+        assert action.shape == (batch, output_dim)
+
+    def test_forward_consistent_with_rbf_zero_cov(self):
+        """ParticleRBFController(obs) == RBFController(obs, zeros)[0]."""
+        from torchrl.modules.models.rbf_controller import ParticleRBFController
+
+        base = RBFController(
+            input_dim=4, output_dim=1, max_action=1.0, n_basis=5
+        ).double()
+        particle = ParticleRBFController(base)
+
+        obs = torch.randn(2, 4, dtype=torch.float64)
+        zero_cov = torch.zeros(2, 4, 4, dtype=torch.float64)
+
+        action_particle = particle(obs)
+        action_rbf, _, _ = base(obs, zero_cov)
+
+        torch.testing.assert_close(action_particle, action_rbf)
+
+    def test_gradients_flow(self):
+        from torchrl.modules.models.rbf_controller import ParticleRBFController
+
+        base = RBFController(
+            input_dim=4, output_dim=1, max_action=1.0, n_basis=5
+        ).double()
+        particle = ParticleRBFController(base)
+
+        obs = torch.randn(2, 4, dtype=torch.float64)
+        action = particle(obs)
+        action.sum().backward()
+
+        for name, param in base.named_parameters():
+            assert param.grad is not None, f"No gradient for {name}"
+
+    def test_as_tensordict_module(self):
+        from torchrl.modules.models.rbf_controller import ParticleRBFController
+
+        base = RBFController(
+            input_dim=4, output_dim=1, max_action=1.0, n_basis=5
+        ).double()
+        particle = ParticleRBFController(base)
+
+        module = TensorDictModule(
+            module=particle,
+            in_keys=["observation"],
+            out_keys=["action"],
+        )
+
+        td = TensorDict(
+            {"observation": torch.randn(2, 4, dtype=torch.float64)},
+            batch_size=[2],
+        )
+        out = module(td)
+        assert "action" in out.keys()
+        assert out["action"].shape == (2, 1)
+
+
+@pytest.mark.skipif(not _has_botorch, reason="botorch/gpytorch not installed")
+class TestMCPILCOIntegration:
+    """End-to-end tests for MC-PILCO particle rollout and cost gradient."""
+
+    @staticmethod
+    def _fit_model(obs_dim, action_dim, n_samples=20):
+        from torchrl.modules.models.gp import GPWorldModel
+
+        obs = torch.randn(n_samples, obs_dim, dtype=torch.float64)
+        action = torch.randn(n_samples, action_dim, dtype=torch.float64)
+        next_obs = obs + 0.1 * torch.randn(n_samples, obs_dim, dtype=torch.float64)
+
+        dataset = TensorDict(
+            {
+                "observation": obs,
+                "action": action,
+                ("next", "observation"): next_obs,
+            },
+            batch_size=[n_samples],
+        )
+
+        model = GPWorldModel(obs_dim=obs_dim, action_dim=action_dim).double()
+        model.fit(dataset)
+        model.freeze_and_detach()
+        return model
+
+    def test_particle_rollout_shapes(self):
+        """particle_forward can be chained for T steps with B particles."""
+        obs_dim, action_dim = 2, 1
+        B, T = 10, 5  # particles, horizon
+
+        model = self._fit_model(obs_dim, action_dim)
+
+        obs = torch.randn(B, obs_dim, dtype=torch.float64)
+        for _ in range(T):
+            action = torch.randn(B, action_dim, dtype=torch.float64)
+            obs = model.particle_forward(action, obs)
+
+        assert obs.shape == (B, obs_dim)
+
+    def test_particle_cost_gradients_flow_to_policy(self):
+        """Cost gradients propagate back through particle rollout to policy params."""
+        from torchrl.modules.models.rbf_controller import ParticleRBFController
+
+        obs_dim, action_dim = 2, 1
+        B, T = 8, 3
+
+        model = self._fit_model(obs_dim, action_dim)
+        base = RBFController(
+            input_dim=obs_dim, output_dim=action_dim, max_action=1.0, n_basis=5
+        ).double()
+        policy = ParticleRBFController(base)
+
+        obs = torch.randn(B, obs_dim, dtype=torch.float64)
+        total_cost = torch.zeros(B, dtype=torch.float64)
+
+        for _ in range(T):
+            action = policy(obs)
+            obs = model.particle_forward(action, obs)
+            # Simple squared-distance cost
+            total_cost = total_cost + (obs**2).sum(dim=-1)
+
+        total_cost.mean().backward()
+
+        for name, param in base.named_parameters():
+            assert param.grad is not None, f"No gradient for {name}"
+
+    def test_particle_world_model_as_tensordict_module(self):
+        """GPWorldModel.particle_forward works as a TensorDictModule."""
+        from torchrl.modules.models.gp import GPWorldModel
+
+        obs_dim, action_dim = 2, 1
+        model = self._fit_model(obs_dim, action_dim)
+
+        wm_module = TensorDictModule(
+            module=model,
+            in_keys=["action", "observation"],
+            out_keys=["next_observation"],
+        )
+
+        B = 4
+        td = TensorDict(
+            {
+                "observation": torch.randn(B, obs_dim, dtype=torch.float64),
+                "action": torch.randn(B, action_dim, dtype=torch.float64),
+            },
+            batch_size=[B],
+        )
+        out = wm_module(td)
+        assert "next_observation" in out.keys()
+        assert out["next_observation"].shape == (B, obs_dim)
+
+    def test_particle_imagined_env_rollout(self):
+        """ImaginedEnv with particle world model supports rollout with ParticleRBFController."""
+        from torchrl.modules.models.gp import GPWorldModel
+        from torchrl.modules.models.rbf_controller import ParticleRBFController
+
+        obs_dim, action_dim = 2, 1
+        B, T = 5, 4
+
+        model = self._fit_model(obs_dim, action_dim)
+
+        wm_module = TensorDictModule(
+            module=model,
+            in_keys=["action", "observation"],
+            out_keys=["next_observation"],
+        )
+
+        base_policy = RBFController(
+            input_dim=obs_dim, output_dim=action_dim, max_action=1.0, n_basis=5
+        ).double()
+        particle_policy = ParticleRBFController(base_policy)
+        policy_module = TensorDictModule(
+            module=particle_policy,
+            in_keys=["observation"],
+            out_keys=["action"],
+        )
+
+        class StubEnv(EnvBase):
+            def __init__(self):
+                super().__init__(batch_size=torch.Size([]))
+                self.observation_spec = Composite(
+                    observation=Unbounded(shape=(obs_dim,))
+                )
+                self.action_spec = Unbounded(shape=(action_dim,))
+                self.reward_spec = Unbounded(shape=(1,))
+
+            def _reset(self, tensordict=None):
+                return TensorDict(
+                    {"observation": torch.zeros(obs_dim, dtype=torch.float64)},
+                    batch_size=self.batch_size,
+                )
+
+            def _step(self, tensordict):
+                return TensorDict(
+                    {
+                        "observation": torch.randn(obs_dim, dtype=torch.float64),
+                        "reward": torch.zeros(1, dtype=torch.float64),
+                        "done": torch.tensor(False).unsqueeze(0),
+                        "terminated": torch.tensor(False).unsqueeze(0),
+                    },
+                    batch_size=self.batch_size,
+                )
+
+            def _set_seed(self, seed):
+                pass
+
+        base_env = StubEnv()
+        imagined_env = ImaginedEnv(
+            world_model_module=wm_module, base_env=base_env, batch_size=[B]
+        )
+
+        reset_td = TensorDict(
+            {"observation": torch.randn(B, obs_dim, dtype=torch.float64)},
+            batch_size=[B],
+        )
+        rollout = imagined_env.rollout(
+            max_steps=T, policy=policy_module, tensordict=reset_td
+        )
+
+        assert rollout.shape == (B, T)
+        assert "observation" in rollout.keys()
+
 
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
